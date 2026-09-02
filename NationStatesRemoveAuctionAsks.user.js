@@ -1,6 +1,5 @@
 // ==UserScript==
 // @name         NationStates - Single-Tab Continuous Auto-Remover
-// @namespace    http://tampermonkey.net
 // @version      1.5
 // @description  Processes your entire asks list sequentially inside a single tab to completely bypass pop-up blockers
 // @author       Orks
