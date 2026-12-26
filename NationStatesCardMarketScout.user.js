@@ -1,9 +1,8 @@
-
 // ==UserScript==
 // @name         NationStates Card Market Scout
 // @namespace    Orks
-// @version      6.0
-// @description  Separately scores NationStates card flipping and holding opportunities using current asks, bids and Market Value.
+// @version      6.2
+// @description  Automatically analyses coloured NationStates market opportunities using transaction history.
 // @author       Orks
 // @match        https://*.nationstates.net/*show_market=cards*
 // @match        https://*.nationstates.net/*show_market=auctions*
@@ -14,32 +13,82 @@
     'use strict';
 
     const CONFIG = {
-        discountForFullScore: 0.70,
+        apiDelayMs: 1100,
+        maximumWindow: 15,
+        minimumPricedTrades: 10,
 
-        flip: {
-            premiumScore: 80,
-            opportunityScore: 65,
-            premiumDiscount: 0.50,
-            premiumBidSupport: 0.75,
-            opportunityDiscount: 0.30,
-            opportunityBidSupport: 0.40,
-            speculativeDiscount: 0.50,
-            speculativeMaxBidSupport: 0.40
+        // Historical opportunity score.
+        weights: {
+            opportunity: {
+                discount: 35,
+                liquidity: 25,
+                momentum: 20,
+                bidSupport: 15,
+                marketValue: 5
+            },
+            flip: {
+                discount: 40,
+                liquidity: 20,
+                momentum: 10,
+                bidSupport: 25,
+                marketValue: 5
+            },
+            hold: {
+                discount: 20,
+                liquidity: 30,
+                momentum: 35,
+                bidSupport: 10,
+                marketValue: 5
+            }
         },
 
-        hold: {
-            strongScore: 75,
-            strongDiscount: 0.60,
-            strongBidSupport: 0.25,
-            opportunityDiscount: 0.40,
-            opportunityBidSupport: 0.10,
-            speculativeDiscount: 0.50,
-            speculativeMaxBidSupport: 0.10
+        thresholds: {
+            premium: 85,
+            strong: 70,
+            speculative: 55,
+            watch: 40
         },
 
-        overpriced: {
-            askToMv: 1.50,
-            maxBidToAsk: 0.50
+        history: {
+            strongLiquidityTrades: 30,
+            moderateLiquidityTrades: 15,
+            weakLiquidityTrades: 10,
+
+            strongConcentration: 0.40,
+            moderateConcentration: 0.65,
+
+            fallingMomentum: -10,
+            severeFallingMomentum: -20
+        },
+
+        legacy: {
+            discountForFullScore: 0.70,
+
+            flip: {
+                premiumScore: 80,
+                opportunityScore: 65,
+                premiumDiscount: 0.50,
+                premiumBidSupport: 0.75,
+                opportunityDiscount: 0.30,
+                opportunityBidSupport: 0.40,
+                speculativeDiscount: 0.50,
+                speculativeMaxBidSupport: 0.40
+            },
+
+            hold: {
+                strongScore: 75,
+                strongDiscount: 0.60,
+                strongBidSupport: 0.25,
+                opportunityDiscount: 0.40,
+                opportunityBidSupport: 0.10,
+                speculativeDiscount: 0.50,
+                speculativeMaxBidSupport: 0.10
+            },
+
+            overpriced: {
+                askToMv: 1.50,
+                maxBidToAsk: 0.50
+            }
         }
     };
 
@@ -82,6 +131,13 @@
     const RARITY_PATTERN =
         /\b(ULTRA[\s-]*RARE|LEGENDARY|UNCOMMON|COMMON|EPIC|RARE)\b/i;
 
+    let analysisController = null;
+    let analysisRunning = false;
+
+    // ============================================================
+    // GENERAL HELPERS
+    // ============================================================
+
     function parseMoney(value) {
         if (value == null) return null;
 
@@ -112,6 +168,31 @@
         return Array.from(row.children).filter(element =>
             element.tagName === 'TD' || element.tagName === 'TH'
         );
+    }
+
+    function clamp(value, min = 0, max = 1) {
+        return Math.min(max, Math.max(min, value));
+    }
+
+    function formatMoney(value) {
+        return Number(value).toFixed(2);
+    }
+
+    function roundScore(value) {
+        return Math.round(clamp(value, 0, 100));
+    }
+
+    function median(values) {
+        if (!values.length) return null;
+
+        const sorted = [...values].sort((a, b) => a - b);
+        const middle = Math.floor(sorted.length / 2);
+
+        if (sorted.length % 2) {
+            return sorted[middle];
+        }
+
+        return (sorted[middle - 1] + sorted[middle]) / 2;
     }
 
     function findColumnMap(table) {
@@ -160,18 +241,61 @@
 
         if (!match) return null;
 
-        const rarity = match[1]
+        return match[1]
             .toUpperCase()
             .replace(/[\s]+/g, '-');
-
-        return rarity === 'ULTRA-RARE' ? rarity : rarity;
     }
 
-    function clamp(value, min = 0, max = 1) {
-        return Math.min(max, Math.max(min, value));
+    // ============================================================
+    // CARD IDENTITY
+    // ============================================================
+
+    function getCardIdentity(row) {
+        for (const link of row.querySelectorAll('a[href]')) {
+            const href = link.href || '';
+
+            const cardMatch = href.match(
+                /(?:[?&/])card=(\d+)/i
+            );
+
+            const seasonMatch = href.match(
+                /(?:[?&/])season=(\d+)/i
+            );
+
+            if (cardMatch && seasonMatch) {
+                return {
+                    cardId: cardMatch[1],
+                    season: seasonMatch[1]
+                };
+            }
+        }
+
+        return null;
     }
 
-    function scoreCard(ask, bid, mv) {
+    function registerCandidate(row, ask, bid, mv) {
+        if (ask == null || ask <= 0) return;
+
+        const identity = getCardIdentity(row);
+
+        if (!identity) return;
+
+        row.dataset.marketScoutCandidate = '1';
+        row.dataset.marketScoutCardId = identity.cardId;
+        row.dataset.marketScoutSeason = identity.season;
+        row.dataset.marketScoutAsk = String(ask);
+        row.dataset.marketScoutMv =
+            mv == null ? '' : String(mv);
+        row.dataset.marketScoutBid =
+            bid == null ? '' : String(bid);
+    }
+
+    // ============================================================
+    // LEGACY v6.0 SCORING
+    // Preserved for comparison.
+    // ============================================================
+
+    function scoreLegacyCard(ask, bid, mv) {
         const discount = clamp(1 - ask / mv);
 
         const bidSupport =
@@ -180,9 +304,11 @@
                 : 0;
 
         const discountScore =
-            clamp(discount / CONFIG.discountForFullScore) * 100;
+            clamp(
+                discount /
+                CONFIG.legacy.discountForFullScore
+            ) * 100;
 
-        // Heuristic attractiveness scores, not probabilities or promised returns.
         const flipScore = Math.round(
             discountScore * 0.55 +
             bidSupport * 100 * 0.45
@@ -201,8 +327,8 @@
         };
     }
 
-    function classifyFlip(metrics) {
-        const c = CONFIG.flip;
+    function classifyLegacyFlip(metrics) {
+        const c = CONFIG.legacy.flip;
 
         const {
             discount,
@@ -245,8 +371,8 @@
         return null;
     }
 
-    function classifyHold(metrics) {
-        const c = CONFIG.hold;
+    function classifyLegacyHold(metrics) {
+        const c = CONFIG.legacy.hold;
 
         const {
             discount,
@@ -288,6 +414,10 @@
         return null;
     }
 
+    // ============================================================
+    // ROW ANNOTATION
+    // ============================================================
+
     function addAnnotation(row, labels, tooltip, tone) {
         row.style.opacity = '1';
         row.style.filter = 'none';
@@ -302,7 +432,7 @@
             ':scope > td:first-child, :scope > th:first-child'
         );
 
-        if (!firstCell) return;
+        if (!firstCell) return false;
 
         let panel = firstCell.querySelector(
             '.ns-market-scout-labels'
@@ -327,9 +457,16 @@
         });
 
         row.title = tooltip;
+        return true;
     }
 
     function fade(row) {
+        row.dataset.marketScoutFaded = '1';
+        row.dataset.marketScoutCandidate = '0';
+        delete row.dataset.marketScoutCardId;
+        delete row.dataset.marketScoutSeason;
+        delete row.dataset.marketScoutPriority;
+
         row.style.opacity = '0.30';
         row.style.filter = 'grayscale(75%)';
 
@@ -349,6 +486,10 @@
             row.style.filter = 'grayscale(75%)';
         });
     }
+
+    // ============================================================
+    // LEGACY MARKET SCAN
+    // ============================================================
 
     function processTable(table) {
         const columnMap = findColumnMap(table);
@@ -386,14 +527,6 @@
                 continue;
             }
 
-            const rarity = getRarity(row);
-
-            if (!rarity || !(rarity in JUNK_VALUES)) {
-                fade(row);
-                row.dataset.marketScoutProcessed = '1';
-                continue;
-            }
-
             const ask = parseMoney(
                 cells[columnMap.ask]?.innerText
             );
@@ -406,7 +539,14 @@
                 cells[columnMap.value]?.innerText
             );
 
-            // No valid ask or MV means no reliable buy evaluation.
+            const rarity = getRarity(row);
+
+            if (!rarity || !(rarity in JUNK_VALUES)) {
+                fade(row);
+                row.dataset.marketScoutProcessed = '1';
+                continue;
+            }
+
             if (
                 ask == null ||
                 ask <= 0 ||
@@ -418,8 +558,7 @@
                 continue;
             }
 
-            const metrics = scoreCard(ask, bid, mv);
-
+            const metrics = scoreLegacyCard(ask, bid, mv);
             const labels = [];
 
             let strongestTone = 'neutral';
@@ -436,7 +575,7 @@
                 priority = 1;
             }
 
-            const flip = classifyFlip(metrics);
+            const flip = classifyLegacyFlip(metrics);
 
             if (flip) {
                 labels.push(
@@ -453,7 +592,7 @@
                 }
             }
 
-            const hold = classifyHold(metrics);
+            const hold = classifyLegacyHold(metrics);
 
             if (hold) {
                 labels.push(
@@ -473,10 +612,10 @@
             const bidToAsk = metrics.bidSupport;
 
             const overpriced =
-                ask >= mv * CONFIG.overpriced.askToMv &&
+                ask >= mv * CONFIG.legacy.overpriced.askToMv &&
                 (
                     bid == null ||
-                    bidToAsk < CONFIG.overpriced.maxBidToAsk
+                    bidToAsk < CONFIG.legacy.overpriced.maxBidToAsk
                 );
 
             if (overpriced) {
@@ -515,24 +654,1105 @@
                     `Market Value: ${mv.toFixed(2)}`,
                     `Discount to MV: ${(metrics.discount * 100).toFixed(1)}%`,
                     `Bid support (bid ÷ ask): ${(metrics.bidSupport * 100).toFixed(1)}%`,
-                    `Flip score: ${metrics.flipScore}/100 (heuristic)`,
-                    `Hold score: ${metrics.holdScore}/100 (heuristic)`,
-                    'Scores are indicators, not predicted returns or guarantees.'
+                    `Legacy Flip score: ${metrics.flipScore}/100`,
+                    `Legacy Hold score: ${metrics.holdScore}/100`,
+                    'Legacy scores are heuristic indicators.'
                 ].join('\n');
 
-                addAnnotation(
+                const annotated = addAnnotation(
                     row,
                     labels,
                     tooltip,
                     strongestTone
                 );
+
+                // Only visibly coloured rows enter the history queue.
+                // Greyed-out rows are deliberately excluded.
+                if (annotated) {
+                    registerCandidate(row, ask, bid, mv);
+                    row.dataset.marketScoutCandidate = '1';
+                    row.dataset.marketScoutFaded = '0';
+                    row.dataset.marketScoutPriority = String(priority);
+                } else {
+                    fade(row);
+                }
             }
 
             row.dataset.marketScoutProcessed = '1';
         }
 
-        console.info('[Market Scout] Scan complete.');
+        console.info('[Market Scout] Legacy scan complete.');
     }
+
+    // ============================================================
+    // API TRADE HISTORY
+    // ============================================================
+
+    function getTagText(parent, tagName) {
+        const element =
+            parent.getElementsByTagName(tagName)[0];
+
+        return element
+            ? String(element.textContent || '').trim()
+            : '';
+    }
+
+    function parseTradeHistory(xmlText) {
+        const parser = new DOMParser();
+
+        const xml = parser.parseFromString(
+            xmlText,
+            'application/xml'
+        );
+
+        if (xml.querySelector('parsererror')) {
+            throw new Error('Invalid XML returned by API.');
+        }
+
+        const card = xml.querySelector('CARD');
+
+        if (!card) {
+            throw new Error('API response did not contain CARD.');
+        }
+
+        const apiMarketValue = parseMoney(
+            getTagText(card, 'MARKET_VALUE')
+        );
+
+        const tradeElements = Array.from(
+            card.getElementsByTagName('TRADE')
+        );
+
+        const events = tradeElements.map(trade => {
+            const rawPrice = getTagText(trade, 'PRICE');
+
+            return {
+                buyer: getTagText(trade, 'BUYER'),
+                seller: getTagText(trade, 'SELLER'),
+                price: parseMoney(rawPrice),
+                timestamp:
+                    Number(getTagText(trade, 'TIMESTAMP')) || null
+            };
+        });
+
+        const pricedTrades = events.filter(trade =>
+            trade.price != null && trade.price > 0
+        );
+
+        // API results are expected to be newest first.
+        // Sort by timestamp when available to avoid relying on that.
+        if (
+            pricedTrades.length > 1 &&
+            pricedTrades.every(trade => trade.timestamp != null)
+        ) {
+            pricedTrades.sort(
+                (a, b) => b.timestamp - a.timestamp
+            );
+        }
+
+        return {
+            apiMarketValue,
+            eventCount: events.length,
+            unpricedCount: events.length - pricedTrades.length,
+            pricedTrades
+        };
+    }
+
+    async function fetchTradeHistory(card, signal) {
+        const endpoint =
+            `/cgi-bin/api.cgi?q=card+trades;cardid=${encodeURIComponent(card.cardId)};season=${encodeURIComponent(card.season)}`;
+
+        const response = await fetch(endpoint, {
+            method: 'GET',
+            credentials: 'omit',
+            signal
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        return parseTradeHistory(
+            await response.text()
+        );
+    }
+
+    // ============================================================
+    // HISTORICAL SCORING COMPONENTS
+    // ============================================================
+
+    function discountScore(discount) {
+        if (discount >= 0.30) return 100;
+        if (discount >= 0.20) return 90;
+        if (discount >= 0.10) return 75;
+        if (discount >= 0.05) return 60;
+        if (discount >= 0) return 50;
+        if (discount >= -0.10) return 25;
+        return 0;
+    }
+
+    function momentumScore(momentumPct) {
+        if (momentumPct == null) return 0;
+
+        if (momentumPct >= 20) return 100;
+        if (momentumPct >= 10) return 85;
+        if (momentumPct >= 5) return 70;
+        if (momentumPct > -5) return 50;
+        if (momentumPct > -10) return 30;
+        if (momentumPct > -20) return 15;
+
+        return 0;
+    }
+
+    function participantScore(count) {
+        if (count >= 8) return 100;
+        if (count >= 5) return 75;
+        if (count >= 3) return 50;
+        if (count >= 2) return 25;
+        return 0;
+    }
+
+    function concentrationScore(concentration) {
+        if (concentration <= 0.40) return 100;
+        if (concentration <= 0.65) return 70;
+        if (concentration <= 0.80) return 40;
+        return 10;
+    }
+
+    function volumeScore(count) {
+        if (count >= 30) return 100;
+        if (count >= 20) return 85;
+        if (count >= 15) return 70;
+        if (count >= 10) return 50;
+        return 0;
+    }
+
+    function bidSupportScore(bid, ask) {
+        if (bid == null || ask <= 0) return 0;
+
+        // A bid equal to or above the ask receives full marks.
+        return clamp(bid / ask) * 100;
+    }
+
+    function weightedScore(components, weights) {
+        let total = 0;
+
+        for (const key of Object.keys(weights)) {
+            total += components[key] * weights[key];
+        }
+
+        return total / 100;
+    }
+
+    function getLargestParticipantShare(names) {
+        const counts = new Map();
+
+        names.forEach(name => {
+            if (!name) return;
+
+            counts.set(
+                name,
+                (counts.get(name) || 0) + 1
+            );
+        });
+
+        const knownCount = names.filter(Boolean).length;
+
+        if (!knownCount) return 1;
+
+        return Math.max(...counts.values()) / knownCount;
+    }
+
+    function getLiquidity(trades, buyers, sellers, concentration) {
+        const count = trades.length;
+        const c = CONFIG.history;
+
+        if (
+            count >= c.strongLiquidityTrades &&
+            buyers >= 8 &&
+            sellers >= 8 &&
+            concentration <= c.strongConcentration
+        ) {
+            return 'STRONG';
+        }
+
+        if (
+            count >= c.moderateLiquidityTrades &&
+            buyers >= 5 &&
+            sellers >= 5 &&
+            concentration <= c.moderateConcentration
+        ) {
+            return 'MODERATE';
+        }
+
+        if (
+            count >= c.weakLiquidityTrades &&
+            buyers >= 3 &&
+            sellers >= 3
+        ) {
+            return 'WEAK';
+        }
+
+        return 'VERY WEAK';
+    }
+
+    function getFreshness(latestTimestamp) {
+        if (!latestTimestamp) {
+            return {
+                label: 'UNKNOWN',
+                ageDays: null,
+                cap: 69
+            };
+        }
+
+        const ageDays = Math.max(
+            0,
+            (Date.now() / 1000 - latestTimestamp) / 86400
+        );
+
+        if (ageDays <= 30) {
+            return {
+                label: 'FRESH',
+                ageDays,
+                cap: 100
+            };
+        }
+
+        if (ageDays <= 90) {
+            return {
+                label: 'AGING',
+                ageDays,
+                cap: 84
+            };
+        }
+
+        if (ageDays <= 180) {
+            return {
+                label: 'STALE',
+                ageDays,
+                cap: 69
+            };
+        }
+
+        return {
+            label: 'VERY STALE',
+            ageDays,
+            cap: 54
+        };
+    }
+
+    // ============================================================
+    // HISTORICAL ANALYSIS
+    // ============================================================
+
+    function analyseHistory(history, card) {
+        const trades = history.pricedTrades;
+        const count = trades.length;
+
+        const buyers = new Set(
+            trades.map(trade => trade.buyer).filter(Boolean)
+        );
+
+        const sellers = new Set(
+            trades.map(trade => trade.seller).filter(Boolean)
+        );
+
+        const buyerConcentration =
+            getLargestParticipantShare(
+                trades.map(trade => trade.buyer)
+            );
+
+        const sellerConcentration =
+            getLargestParticipantShare(
+                trades.map(trade => trade.seller)
+            );
+
+        const concentration = Math.max(
+            buyerConcentration,
+            sellerConcentration
+        );
+
+        const liquidity = getLiquidity(
+            trades,
+            buyers.size,
+            sellers.size,
+            concentration
+        );
+
+        let recentMedian = null;
+        let previousMedian = null;
+        let momentumPct = null;
+        let momentumDelta = null;
+        let momentum = 'INSUFFICIENT DATA';
+        let windowSize = 0;
+
+        if (count >= CONFIG.minimumPricedTrades) {
+            windowSize = Math.min(
+                CONFIG.maximumWindow,
+                Math.floor(count / 2)
+            );
+
+            const recent = trades
+                .slice(0, windowSize)
+                .map(trade => trade.price);
+
+            const previous = trades
+                .slice(windowSize, windowSize * 2)
+                .map(trade => trade.price);
+
+            recentMedian = median(recent);
+            previousMedian = median(previous);
+
+            if (
+                recentMedian != null &&
+                previousMedian != null &&
+                previousMedian > 0
+            ) {
+                momentumDelta =
+                    recentMedian - previousMedian;
+
+                momentumPct =
+                    (momentumDelta / previousMedian) * 100;
+
+                if (momentumPct >= 5) {
+                    momentum = 'RISING';
+                } else if (momentumPct <= -5) {
+                    momentum = 'FALLING';
+                } else {
+                    momentum = 'STABLE';
+                }
+            }
+        }
+
+        const latestTimestamp = trades.reduce(
+            (latest, trade) =>
+                trade.timestamp == null
+                    ? latest
+                    : Math.max(latest, trade.timestamp),
+            0
+        );
+
+        const freshness = getFreshness(latestTimestamp);
+
+        const askDiscount =
+            recentMedian != null && recentMedian > 0
+                ? (recentMedian - card.ask) / recentMedian
+                : null;
+
+        const mvDiscount =
+            card.mv != null && card.mv > 0
+                ? (card.mv - card.ask) / card.mv
+                : null;
+
+        const components = {
+            discount:
+                askDiscount == null
+                    ? 0
+                    : discountScore(askDiscount),
+
+            liquidity:
+                (
+                    volumeScore(count) * 0.40 +
+                    participantScore(buyers.size) * 0.20 +
+                    participantScore(sellers.size) * 0.20 +
+                    concentrationScore(concentration) * 0.20
+                ),
+
+            momentum: momentumScore(momentumPct),
+
+            bidSupport: bidSupportScore(
+                card.bid,
+                card.ask
+            ),
+
+            marketValue:
+                mvDiscount == null
+                    ? 0
+                    : discountScore(mvDiscount)
+        };
+
+        const scores = {
+            opportunity: weightedScore(
+                components,
+                CONFIG.weights.opportunity
+            ),
+
+            flip: weightedScore(
+                components,
+                CONFIG.weights.flip
+            ),
+
+            hold: weightedScore(
+                components,
+                CONFIG.weights.hold
+            )
+        };
+
+        let cap = 100;
+        const restrictions = [];
+
+        if (count < CONFIG.minimumPricedTrades) {
+            return {
+                insufficient: true,
+                pricedCount: count,
+                eventCount: history.eventCount,
+                unpricedCount: history.unpricedCount,
+                apiMarketValue: history.apiMarketValue,
+                recentMedian,
+                previousMedian,
+                momentum,
+                buyers: buyers.size,
+                sellers: sellers.size,
+                liquidity,
+                freshness,
+                components,
+                scores: null,
+                restrictions: [
+                    `Fewer than ${CONFIG.minimumPricedTrades} priced transactions`
+                ]
+            };
+        }
+
+        if (liquidity === 'VERY WEAK') {
+            cap = Math.min(cap, 54);
+            restrictions.push('Very weak liquidity: maximum score 54');
+        } else if (liquidity === 'WEAK') {
+            cap = Math.min(cap, 69);
+            restrictions.push('Weak liquidity: maximum score 69');
+        }
+
+        if (freshness.cap < 100) {
+            cap = Math.min(cap, freshness.cap);
+            restrictions.push(
+                `${freshness.label} transaction history: maximum score ${freshness.cap}`
+            );
+        }
+
+        if (
+            momentumPct != null &&
+            momentumPct <= CONFIG.history.severeFallingMomentum
+        ) {
+            cap = Math.min(cap, 69);
+            restrictions.push(
+                'Severely falling momentum: maximum score 69'
+            );
+        } else if (
+            momentumPct != null &&
+            momentumPct <= CONFIG.history.fallingMomentum
+        ) {
+            cap = Math.min(cap, 84);
+            restrictions.push(
+                'Falling momentum: maximum score 84'
+            );
+        }
+
+        scores.opportunity = roundScore(
+            Math.min(scores.opportunity, cap)
+        );
+
+        scores.flip = roundScore(
+            Math.min(scores.flip, cap)
+        );
+
+        scores.hold = roundScore(
+            Math.min(scores.hold, cap)
+        );
+
+        return {
+            insufficient: false,
+            pricedCount: count,
+            eventCount: history.eventCount,
+            unpricedCount: history.unpricedCount,
+            apiMarketValue: history.apiMarketValue,
+            recentMedian,
+            previousMedian,
+            momentum,
+            momentumPct,
+            momentumDelta,
+            windowSize,
+            askDiscount,
+            mvDiscount,
+            buyers: buyers.size,
+            sellers: sellers.size,
+            concentration,
+            liquidity,
+            freshness,
+            components,
+            scores,
+            restrictions
+        };
+    }
+
+    // ============================================================
+    // HISTORICAL CLASSIFICATIONS
+    // ============================================================
+
+    function classifyHistorical(score) {
+        const t = CONFIG.thresholds;
+
+        if (score >= t.premium) {
+            return {
+                label: 'PREMIUM OPPORTUNITY',
+                tone: 'premium'
+            };
+        }
+
+        if (score >= t.strong) {
+            return {
+                label: 'STRONG OPPORTUNITY',
+                tone: 'good'
+            };
+        }
+
+        if (score >= t.speculative) {
+            return {
+                label: 'SPECULATIVE OPPORTUNITY',
+                tone: 'speculative'
+            };
+        }
+
+        if (score >= t.watch) {
+            return {
+                label: 'WATCHLIST',
+                tone: 'neutral'
+            };
+        }
+
+        return {
+            label: 'AVOID',
+            tone: 'avoid'
+        };
+    }
+
+    // ============================================================
+    // HISTORY DISPLAY
+    // ============================================================
+
+    function addHistoryAnnotation(row, result, history) {
+        const firstCell = row.querySelector(
+            ':scope > td:first-child, :scope > th:first-child'
+        );
+
+        if (!firstCell) return;
+
+        let panel = firstCell.querySelector(
+            '.ns-market-scout-history'
+        );
+
+        if (!panel) {
+            panel = document.createElement('div');
+            panel.className = 'ns-market-scout-history';
+
+            panel.style.cssText = [
+                'font-size:11px',
+                'line-height:1.5',
+                'margin-top:6px',
+                'padding:5px',
+                'border-top:1px solid rgba(128,128,128,0.5)',
+                'white-space:normal'
+            ].join(';');
+
+            firstCell.appendChild(panel);
+        }
+
+        panel.replaceChildren();
+
+        if (result.error) {
+            panel.textContent = `API ERROR · ${result.error}`;
+            panel.style.color = '#d44';
+            return;
+        }
+
+        const heading = document.createElement('div');
+        heading.style.fontWeight = '700';
+
+        if (history.insufficient) {
+            heading.textContent =
+                'HISTORICAL SCORE · INSUFFICIENT DATA';
+            heading.style.color = '#888';
+        } else {
+            const classification = classifyHistorical(
+                history.scores.opportunity
+            );
+
+            heading.textContent =
+                `${classification.label} · ${history.scores.opportunity}/100`;
+
+            heading.style.color =
+                classification.tone === 'premium' ? '#c99b00' :
+                classification.tone === 'good' ? '#159447' :
+                classification.tone === 'speculative' ? '#d58b00' :
+                classification.tone === 'avoid' ? '#c44' :
+                'inherit';
+        }
+
+        panel.appendChild(heading);
+
+        const lines = [];
+
+        if (!history.insufficient) {
+            lines.push(
+                `Historical opportunity score: ${history.scores.opportunity}/100`
+            );
+
+            lines.push(
+                `Flip score: ${history.scores.flip}/100`
+            );
+
+            lines.push(
+                `Hold score: ${history.scores.hold}/100`
+            );
+        }
+
+        lines.push(
+            `Recent median: ${history.recentMedian == null ? 'N/A' : formatMoney(history.recentMedian)}`
+        );
+
+        lines.push(
+            `Previous median: ${history.previousMedian == null ? 'N/A' : formatMoney(history.previousMedian)}`
+        );
+
+        lines.push(
+            `Ask vs recent median: ${history.askDiscount == null ? 'N/A' : `${(history.askDiscount * 100).toFixed(1)}%`}`
+        );
+
+        lines.push(
+            `Momentum: ${history.momentum}`
+        );
+
+        if (history.momentumPct != null) {
+            const sign =
+                history.momentumDelta > 0 ? '+' : '';
+
+            lines.push(
+                `Median movement: ${sign}${formatMoney(history.momentumDelta)} (${sign}${history.momentumPct.toFixed(1)}%)`
+            );
+        }
+
+        lines.push(
+            `Liquidity: ${history.liquidity}`
+        );
+
+        lines.push(
+            `Priced transactions: ${history.pricedCount} / ${history.eventCount} events`
+        );
+
+        lines.push(
+            `Buyers / sellers: ${history.buyers} / ${history.sellers}`
+        );
+
+        if (history.concentration != null) {
+            lines.push(
+                `Participant concentration: ${(history.concentration * 100).toFixed(1)}%`
+            );
+        }
+
+        lines.push(
+            `History freshness: ${history.freshness.label}` +
+            (
+                history.freshness.ageDays == null
+                    ? ''
+                    : ` (${Math.floor(history.freshness.ageDays)} days)`
+            )
+        );
+
+        if (history.apiMarketValue != null) {
+            lines.push(
+                `API market value: ${formatMoney(history.apiMarketValue)}`
+            );
+        }
+
+        lines.forEach(text => {
+            const line = document.createElement('div');
+            line.textContent = text;
+            panel.appendChild(line);
+        });
+
+        if (history.restrictions.length) {
+            const restrictions = document.createElement('div');
+
+            restrictions.style.cssText =
+                'margin-top:3px;color:#d58b00;font-size:10px;';
+
+            restrictions.textContent =
+                `Scoring restrictions: ${history.restrictions.join('; ')}`;
+
+            panel.appendChild(restrictions);
+        }
+
+        if (!history.insufficient) {
+            const breakdown = document.createElement('details');
+            breakdown.style.marginTop = '4px';
+
+            const summary = document.createElement('summary');
+            summary.textContent = 'Scoring breakdown';
+            summary.style.cursor = 'pointer';
+
+            const breakdownText = document.createElement('div');
+            breakdownText.style.cssText =
+                'font-size:10px;color:#888;margin-top:3px;';
+
+            breakdownText.textContent = [
+                `Discount: ${history.components.discount.toFixed(1)}/100`,
+                `Liquidity: ${history.components.liquidity.toFixed(1)}/100`,
+                `Momentum: ${history.components.momentum.toFixed(1)}/100`,
+                `Bid support: ${history.components.bidSupport.toFixed(1)}/100`,
+                `Market value: ${history.components.marketValue.toFixed(1)}/100`
+            ].join(' · ');
+
+            breakdown.append(summary, breakdownText);
+            panel.appendChild(breakdown);
+        }
+
+        const note = document.createElement('div');
+
+        note.style.cssText =
+            'font-size:10px;color:#888;margin-top:4px;';
+
+        note.textContent =
+            `Unpriced events excluded: ${history.unpricedCount}. Historical scores are heuristic indicators, not predicted returns.`;
+
+        panel.appendChild(note);
+    }
+
+    // ============================================================
+    // CANDIDATE COLLECTION
+    // ============================================================
+
+    function getCandidates() {
+        const rows = Array.from(
+            document.querySelectorAll(
+                'tr[data-market-scout-candidate="1"]'
+            )
+        ).filter(row => row.dataset.marketScoutHistoryDone !== '1');
+
+        const unique = new Map();
+
+        rows.forEach(row => {
+            const cardId = row.dataset.marketScoutCardId;
+            const season = row.dataset.marketScoutSeason;
+
+            if (!cardId || !season) return;
+
+            const key = `${cardId}:${season}`;
+
+            if (!unique.has(key)) {
+                unique.set(key, {
+                    cardId,
+                    season,
+                    ask: Number(row.dataset.marketScoutAsk),
+                    bid: parseMoney(row.dataset.marketScoutBid),
+                    mv: parseMoney(row.dataset.marketScoutMv),
+                    priority: Number(row.dataset.marketScoutPriority) || 0,
+                    rows: []
+                });
+            }
+
+            const candidate = unique.get(key);
+            candidate.rows.push(row);
+            candidate.priority = Math.max(
+                candidate.priority,
+                Number(row.dataset.marketScoutPriority) || 0
+            );
+        });
+
+        // Process the strongest existing market signals first.
+        return Array.from(unique.values()).sort(
+            (a, b) => b.priority - a.priority
+        );
+    }
+
+    // ============================================================
+    // USER CONTROLS
+    // ============================================================
+
+    function setControls(analyseButton, stopButton, running) {
+        analyseButton.disabled = running;
+        analyseButton.style.opacity = running ? '0.5' : '1';
+
+        stopButton.disabled = !running;
+        stopButton.style.opacity = running ? '1' : '0.5';
+    }
+
+    function createControls() {
+        const existingPanel = document.getElementById(
+            'ns-market-scout-controls'
+        );
+
+        if (existingPanel) {
+            existingPanel.remove();
+        }
+
+        const panel = document.createElement('div');
+        panel.id = 'ns-market-scout-controls';
+
+        panel.style.cssText = [
+            'position:fixed',
+            'right:16px',
+            'bottom:16px',
+            'z-index:99999',
+            'background:#222',
+            'color:#fff',
+            'padding:12px',
+            'border:1px solid #666',
+            'border-radius:8px',
+            'box-shadow:0 3px 12px rgba(0,0,0,0.35)',
+            'font:12px Arial,sans-serif',
+            'min-width:230px',
+            'max-width:300px'
+        ].join(';');
+
+        const title = document.createElement('div');
+        title.textContent = 'Market Scout v6.2';
+
+        title.style.cssText =
+            'font-weight:700;font-size:13px;margin-bottom:8px;';
+
+        const description = document.createElement('div');
+
+        description.textContent =
+            'Automatic history analysis · Coloured cards only';
+
+        description.style.cssText =
+            'font-size:10px;color:#bbb;margin-bottom:8px;';
+
+        const analyseButton = document.createElement('button');
+
+        analyseButton.textContent = 'Analyse / Retry Coloured Cards';
+
+        analyseButton.style.cssText = [
+            'width:100%',
+            'padding:7px',
+            'border:0',
+            'border-radius:4px',
+            'background:#168447',
+            'color:#fff',
+            'font-weight:700',
+            'cursor:pointer'
+        ].join(';');
+
+        const stopButton = document.createElement('button');
+
+        stopButton.textContent = 'Stop';
+        stopButton.disabled = true;
+
+        stopButton.style.cssText = [
+            'width:100%',
+            'padding:6px',
+            'margin-top:5px',
+            'border:0',
+            'border-radius:4px',
+            'background:#a33',
+            'color:#fff',
+            'cursor:pointer',
+            'opacity:0.5'
+        ].join(';');
+
+        const status = document.createElement('div');
+
+        status.textContent = 'Ready';
+        status.style.cssText =
+            'margin-top:8px;color:#ccc;line-height:1.4;';
+
+        analyseButton.addEventListener('click', () => {
+            runHistoryAnalysis({
+                analyseButton,
+                stopButton,
+                status
+            });
+        });
+
+        stopButton.addEventListener('click', () => {
+            if (analysisController) {
+                analysisController.abort();
+            }
+        });
+
+        panel.append(
+            title,
+            description,
+            analyseButton,
+            stopButton,
+            status
+        );
+
+        document.body.appendChild(panel);
+
+        return {
+            analyseButton,
+            stopButton,
+            status
+        };
+    }
+
+    function wait(ms, signal) {
+        return new Promise((resolve, reject) => {
+            if (signal.aborted) {
+                reject(
+                    new DOMException('Aborted', 'AbortError')
+                );
+                return;
+            }
+
+            const timeout = setTimeout(() => {
+                signal.removeEventListener('abort', onAbort);
+                resolve();
+            }, ms);
+
+            function onAbort() {
+                clearTimeout(timeout);
+
+                reject(
+                    new DOMException('Aborted', 'AbortError')
+                );
+            }
+
+            signal.addEventListener('abort', onAbort, {
+                once: true
+            });
+        });
+    }
+
+    // ============================================================
+    // MAIN API ANALYSIS
+    // ============================================================
+
+    async function runHistoryAnalysis(controls) {
+        const {
+            analyseButton,
+            stopButton,
+            status
+        } = controls;
+
+        if (analysisRunning) return;
+
+        const candidates = getCandidates();
+
+        if (!candidates.length) {
+            status.textContent =
+                'No unanalysed coloured cards. Greyed-out cards are ignored.';
+            return;
+        }
+
+        analysisRunning = true;
+        analysisController = new AbortController();
+
+        const signal = analysisController.signal;
+
+        setControls(analyseButton, stopButton, true);
+
+        let completed = 0;
+        let failed = 0;
+
+        status.textContent =
+            `Analysing ${candidates.length} coloured cards, highest-priority opportunities first...`;
+
+        try {
+            for (const card of candidates) {
+                if (signal.aborted) break;
+
+                status.textContent =
+                    `Analysing ${completed + failed + 1} / ${candidates.length} · Card ${card.cardId}`;
+
+                try {
+                    const result = await fetchTradeHistory(
+                        card,
+                        signal
+                    );
+
+                    const history = analyseHistory(
+                        result,
+                        card
+                    );
+
+                    card.rows.forEach(row => {
+                        addHistoryAnnotation(
+                            row,
+                            result,
+                            history
+                        );
+                        row.dataset.marketScoutHistoryDone = '1';
+                    });
+
+                    completed++;
+                } catch (error) {
+                    if (
+                        error.name === 'AbortError' ||
+                        signal.aborted
+                    ) {
+                        break;
+                    }
+
+                    console.error(
+                        '[Market Scout] API request failed:',
+                        card.cardId,
+                        error
+                    );
+
+                    const failure = {
+                        error: error.message
+                    };
+
+                    card.rows.forEach(row => {
+                        addHistoryAnnotation(
+                            row,
+                            failure,
+                            null
+                        );
+                    });
+
+                    failed++;
+                }
+
+                if (
+                    completed + failed < candidates.length &&
+                    !signal.aborted
+                ) {
+                    await wait(
+                        CONFIG.apiDelayMs,
+                        signal
+                    );
+                }
+            }
+        } catch (error) {
+            if (error.name !== 'AbortError') {
+                console.error(
+                    '[Market Scout] Analysis error:',
+                    error
+                );
+            }
+        } finally {
+            analysisRunning = false;
+            analysisController = null;
+
+            setControls(
+                analyseButton,
+                stopButton,
+                false
+            );
+
+            if (signal.aborted) {
+                status.textContent =
+                    `Stopped. ${completed} analysed, ${failed} failed.`;
+            } else {
+                status.textContent =
+                    `Finished. ${completed} analysed, ${failed} failed.`;
+            }
+
+            console.info(
+                '[Market Scout] Historical analysis complete.',
+                {
+                    completed,
+                    failed,
+                    total: candidates.length
+                }
+            );
+        }
+    }
+
+    // ============================================================
+    // INITIALISE
+    // ============================================================
 
     const tables = document.querySelectorAll(
         '.auctionstopcardstable, .auctionslisttable'
@@ -541,4 +1761,25 @@
     if (!tables.length) return;
 
     tables.forEach(processTable);
+
+    const controls = createControls();
+    const colouredRows = document.querySelectorAll(
+        'tr[data-market-scout-candidate="1"]'
+    ).length;
+    const greyedRows = document.querySelectorAll(
+        'tr[data-market-scout-faded="1"]'
+    ).length;
+
+    if (colouredRows > 0) {
+        controls.status.textContent =
+            `Found ${colouredRows} coloured rows; ${greyedRows} greyed-out rows skipped. Starting automatic analysis...`;
+
+        // Automatic analysis begins immediately after the legacy scan.
+        // The queue contains only coloured rows and is priority-sorted.
+        runHistoryAnalysis(controls);
+    } else {
+        controls.status.textContent =
+            `No coloured opportunities found. ${greyedRows} greyed-out rows skipped.`;
+    }
+
 })();
