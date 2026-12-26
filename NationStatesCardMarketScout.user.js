@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NationStates Card Market Scout
 // @namespace    Orks
-// @version      6.2
-// @description  Automatically analyses coloured NationStates market opportunities using transaction history.
+// @version      6.3
+// @description  Automatically analyses coloured NationStates market opportunities using transaction history and rarity-relative market valuations.
 // @author       Orks
 // @match        https://*.nationstates.net/*show_market=cards*
 // @match        https://*.nationstates.net/*show_market=auctions*
@@ -16,6 +16,21 @@
         apiDelayMs: 1100,
         maximumWindow: 15,
         minimumPricedTrades: 10,
+
+        // Rarity-relative market valuation.
+        marketValue: {
+            minimumSample: 10,
+
+            // Absolute minimum MV thresholds.
+            premiumMinimum: 1.00,
+            highMinimum: 0.50,
+            standardMinimum: 0.10,
+
+            // Relative percentile thresholds.
+            premiumPercentile: 0.90,
+            highPercentile: 0.75,
+            standardPercentile: 0.25
+        },
 
         // Historical opportunity score.
         weights: {
@@ -247,6 +262,150 @@
     }
 
     // ============================================================
+    // RARITY-RELATIVE MARKET VALUE
+    // ============================================================
+
+    function percentile(values, p) {
+        if (!values.length) return null;
+
+        const sorted = [...values].sort((a, b) => a - b);
+
+        if (sorted.length === 1) return sorted[0];
+
+        const index = (sorted.length - 1) * p;
+        const lower = Math.floor(index);
+        const upper = Math.ceil(index);
+        const fraction = index - lower;
+
+        return sorted[lower] +
+            (sorted[upper] - sorted[lower]) * fraction;
+    }
+
+    function buildRarityMarketValueDistributions(tables) {
+        const distributions = new Map();
+
+        for (const table of tables) {
+            const columnMap = findColumnMap(table);
+
+            if (!columnMap) continue;
+
+            for (const row of columnMap.rows) {
+                if (row === columnMap.headerRow) continue;
+
+                const cells = directCells(row);
+                const rarity = getRarity(row);
+
+                if (!rarity || !(rarity in JUNK_VALUES)) {
+                    continue;
+                }
+
+                const mv = parseMoney(
+                    cells[columnMap.value]?.innerText
+                );
+
+                if (mv == null || mv <= 0) continue;
+
+                if (!distributions.has(rarity)) {
+                    distributions.set(rarity, []);
+                }
+
+                distributions.get(rarity).push(mv);
+            }
+        }
+
+        const result = new Map();
+
+        for (const [rarity, values] of distributions) {
+            if (values.length < CONFIG.marketValue.minimumSample) {
+                result.set(rarity, {
+                    count: values.length,
+                    sufficient: false
+                });
+
+                continue;
+            }
+
+            result.set(rarity, {
+                count: values.length,
+                sufficient: true,
+                premium: percentile(
+                    values,
+                    CONFIG.marketValue.premiumPercentile
+                ),
+                high: percentile(
+                    values,
+                    CONFIG.marketValue.highPercentile
+                ),
+                standard: percentile(
+                    values,
+                    CONFIG.marketValue.standardPercentile
+                )
+            });
+        }
+
+        return result;
+    }
+
+    function classifyRarityMarketValue(rarity, mv, distributions) {
+        const distribution = distributions.get(rarity);
+
+        if (
+            !distribution ||
+            !distribution.sufficient ||
+            mv == null
+        ) {
+            return null;
+        }
+
+        const config = CONFIG.marketValue;
+
+        // A card must meet BOTH the absolute MV threshold
+        // and the rarity-relative percentile threshold.
+        if (
+            mv >= config.premiumMinimum &&
+            mv >= distribution.premium
+        ) {
+            return {
+                label: 'PREMIUM MV',
+                tier: 'premium',
+                sampleSize: distribution.count,
+                percentileValues: distribution
+            };
+        }
+
+        if (
+            mv >= config.highMinimum &&
+            mv >= distribution.high
+        ) {
+            return {
+                label: 'HIGH MV',
+                tier: 'high',
+                sampleSize: distribution.count,
+                percentileValues: distribution
+            };
+        }
+
+        if (
+            mv >= config.standardMinimum &&
+            mv >= distribution.standard
+        ) {
+            return {
+                label: 'STANDARD MV',
+                tier: 'standard',
+                sampleSize: distribution.count,
+                percentileValues: distribution
+            };
+        }
+
+        return {
+            label: 'LOW MV',
+            tier: 'low',
+            sampleSize: distribution.count,
+            percentileValues: distribution
+        };
+    }
+
+    // ============================================================
     // CARD IDENTITY
     // ============================================================
 
@@ -463,6 +622,7 @@
     function fade(row) {
         row.dataset.marketScoutFaded = '1';
         row.dataset.marketScoutCandidate = '0';
+
         delete row.dataset.marketScoutCardId;
         delete row.dataset.marketScoutSeason;
         delete row.dataset.marketScoutPriority;
@@ -491,7 +651,7 @@
     // LEGACY MARKET SCAN
     // ============================================================
 
-    function processTable(table) {
+    function processTable(table, rarityMarketValues) {
         const columnMap = findColumnMap(table);
 
         if (!columnMap) {
@@ -561,12 +721,20 @@
             const metrics = scoreLegacyCard(ask, bid, mv);
             const labels = [];
 
+            const marketValueClassification =
+                classifyRarityMarketValue(
+                    rarity,
+                    mv,
+                    rarityMarketValues
+                );
+
             let strongestTone = 'neutral';
             let priority = 0;
 
             const junkValue = JUNK_VALUES[rarity];
+            const isJunkFloorBuy = ask <= junkValue;
 
-            if (ask <= junkValue) {
+            if (isJunkFloorBuy) {
                 labels.push(
                     `JUNK FLOOR BUY ${junkValue.toFixed(2)}`
                 );
@@ -640,6 +808,14 @@
                 labels.push('MV UNCONFIRMED');
             }
 
+            // Add rarity-relative MV classification only to
+            // rows that already qualify for a legacy annotation.
+            if (labels.length && marketValueClassification) {
+                labels.push(
+                    marketValueClassification.label
+                );
+            }
+
             if (!labels.length) {
                 fade(row);
             } else {
@@ -652,12 +828,18 @@
                     `Ask: ${ask.toFixed(2)}`,
                     `Bid: ${bidText}`,
                     `Market Value: ${mv.toFixed(2)}`,
+                    marketValueClassification
+                        ? `Rarity-relative valuation: ${marketValueClassification.label}`
+                        : 'Rarity-relative valuation: INSUFFICIENT DATA',
+                    marketValueClassification
+                        ? `Rarity sample: ${marketValueClassification.sampleSize} cards`
+                        : '',
                     `Discount to MV: ${(metrics.discount * 100).toFixed(1)}%`,
                     `Bid support (bid ÷ ask): ${(metrics.bidSupport * 100).toFixed(1)}%`,
                     `Legacy Flip score: ${metrics.flipScore}/100`,
                     `Legacy Hold score: ${metrics.holdScore}/100`,
                     'Legacy scores are heuristic indicators.'
-                ].join('\n');
+                ].filter(Boolean).join('\n');
 
                 const annotated = addAnnotation(
                     row,
@@ -666,13 +848,24 @@
                     strongestTone
                 );
 
-                // Only visibly coloured rows enter the history queue.
-                // Greyed-out rows are deliberately excluded.
+                // Junk-floor buys remain visibly labelled but are
+                // excluded from historical API analysis.
+                // All other visibly coloured rows remain eligible.
                 if (annotated) {
-                    registerCandidate(row, ask, bid, mv);
-                    row.dataset.marketScoutCandidate = '1';
                     row.dataset.marketScoutFaded = '0';
-                    row.dataset.marketScoutPriority = String(priority);
+
+                    if (isJunkFloorBuy) {
+                        row.dataset.marketScoutCandidate = '0';
+
+                        delete row.dataset.marketScoutCardId;
+                        delete row.dataset.marketScoutSeason;
+                        delete row.dataset.marketScoutPriority;
+                    } else {
+                        registerCandidate(row, ask, bid, mv);
+
+                        row.dataset.marketScoutCandidate = '1';
+                        row.dataset.marketScoutPriority = String(priority);
+                    }
                 } else {
                     fade(row);
                 }
@@ -1503,7 +1696,7 @@
         ].join(';');
 
         const title = document.createElement('div');
-        title.textContent = 'Market Scout v6.2';
+        title.textContent = 'Market Scout v6.3';
 
         title.style.cssText =
             'font-weight:700;font-size:13px;margin-bottom:8px;';
@@ -1511,7 +1704,7 @@
         const description = document.createElement('div');
 
         description.textContent =
-            'Automatic history analysis · Coloured cards only';
+            'Coloured opportunities only · Junk-floor buys excluded';
 
         description.style.cssText =
             'font-size:10px;color:#bbb;margin-bottom:8px;';
@@ -1630,7 +1823,7 @@
 
         if (!candidates.length) {
             status.textContent =
-                'No unanalysed coloured cards. Greyed-out cards are ignored.';
+                'No unanalysed eligible cards. Junk-floor buys and greyed-out cards are excluded.';
             return;
         }
 
@@ -1645,7 +1838,7 @@
         let failed = 0;
 
         status.textContent =
-            `Analysing ${candidates.length} coloured cards, highest-priority opportunities first...`;
+            `Analysing ${candidates.length} eligible coloured cards, highest-priority opportunities first...`;
 
         try {
             for (const card of candidates) {
@@ -1671,6 +1864,7 @@
                             result,
                             history
                         );
+
                         row.dataset.marketScoutHistoryDone = '1';
                     });
 
@@ -1760,26 +1954,40 @@
 
     if (!tables.length) return;
 
-    tables.forEach(processTable);
+    // Build rarity-relative MV distributions before annotating rows.
+    // All valid rows contribute, including rows that will be greyed out.
+    const rarityMarketValues =
+        buildRarityMarketValueDistributions(tables);
+
+    console.info(
+        '[Market Scout] Rarity-relative MV distributions:',
+        Object.fromEntries(rarityMarketValues)
+    );
+
+    tables.forEach(table => {
+        processTable(table, rarityMarketValues);
+    });
 
     const controls = createControls();
+
     const colouredRows = document.querySelectorAll(
         'tr[data-market-scout-candidate="1"]'
     ).length;
+
     const greyedRows = document.querySelectorAll(
         'tr[data-market-scout-faded="1"]'
     ).length;
 
     if (colouredRows > 0) {
         controls.status.textContent =
-            `Found ${colouredRows} coloured rows; ${greyedRows} greyed-out rows skipped. Starting automatic analysis...`;
+            `Found ${colouredRows} eligible rows; ${greyedRows} greyed-out rows skipped. Junk-floor buys excluded. Starting analysis...`;
 
         // Automatic analysis begins immediately after the legacy scan.
-        // The queue contains only coloured rows and is priority-sorted.
+        // The queue contains only eligible coloured rows and is priority-sorted.
         runHistoryAnalysis(controls);
     } else {
         controls.status.textContent =
-            `No coloured opportunities found. ${greyedRows} greyed-out rows skipped.`;
+            `No eligible opportunities found. ${greyedRows} greyed-out rows skipped. Junk-floor buys excluded.`;
     }
 
 })();
